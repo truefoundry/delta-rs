@@ -3089,10 +3089,15 @@ mod tests {
             batches: batches.into(),
             stats_parsed_from_json: true,
         };
-        assert!(
+        assert_eq!(
             good.stats_parsed_reusable(&snapshot.inner),
-            "stored stats built by this snapshot are reusable"
+            stats_reuse_enabled(),
+            "stored stats built by this snapshot are reusable exactly when reuse is on"
         );
+        if !stats_reuse_enabled() {
+            // Nothing is reusable with reuse off; the gates below are checked in the default run.
+            return Ok(());
+        }
 
         let stats_idx = batch.schema().index_of(FIELD_STATS_PARSED)?;
         let without_stats: Vec<usize> = (0..batch.num_columns())
@@ -3201,7 +3206,11 @@ mod tests {
         append_test_add_with_stats(&mut table, "part-00000.snappy.parquet", &stats(0)).await?;
         let log_store = table.log_store();
         let eager = EagerSnapshot::try_new(log_store.as_ref(), None).await?;
-        assert!(seed_reusable(&eager), "a fresh JSON load is reusable");
+        assert_eq!(
+            seed_reusable(&eager),
+            stats_reuse_enabled(),
+            "a fresh JSON load is reusable exactly when reuse is on"
+        );
 
         let mut restored: EagerSnapshot = serde_json::from_value(serde_json::to_value(&eager)?)?;
         assert!(
@@ -3212,9 +3221,10 @@ mod tests {
         // The refresh can't reuse the restored stats, so it parses every file's JSON.
         append_test_add_with_stats(&mut table, "part-00001.snappy.parquet", &stats(1)).await?;
         restored.update(log_store.as_ref(), None).await?;
-        assert!(
+        assert_eq!(
             seed_reusable(&restored),
-            "a refresh that parsed every file's JSON is reusable again"
+            stats_reuse_enabled(),
+            "a refresh that parsed every file's JSON is reusable again (with reuse on)"
         );
         let fresh = EagerSnapshot::try_new(log_store.as_ref(), None).await?;
         assert_eq!(
@@ -3222,7 +3232,7 @@ mod tests {
             materialized_stats_rows(&fresh)
         );
 
-        // This refresh reuses the stored stats and must still match a fresh load.
+        // With reuse on, this refresh reuses the stored stats. It must still match a fresh load.
         append_test_add_with_stats(&mut table, "part-00002.snappy.parquet", &stats(2)).await?;
         restored.update(log_store.as_ref(), None).await?;
         let fresh = EagerSnapshot::try_new(log_store.as_ref(), None).await?;
@@ -3230,7 +3240,7 @@ mod tests {
             materialized_stats_rows(&restored),
             materialized_stats_rows(&fresh)
         );
-        assert!(seed_reusable(&restored));
+        assert_eq!(seed_reusable(&restored), stats_reuse_enabled());
         Ok(())
     }
 

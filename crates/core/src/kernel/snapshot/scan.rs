@@ -559,7 +559,7 @@ impl Scan {
     ) -> SendableScanMetadataStream {
         tracing::debug!(
             target: "deltalake::stats_reuse",
-            reuse = reuse_stats_parsed,
+            reuse_offered = reuse_stats_parsed,
             "seeded scan metadata"
         );
         let inner = self.inner.clone();

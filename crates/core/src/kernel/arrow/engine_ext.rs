@@ -240,6 +240,7 @@ fn physical_column_name(
 ///    nullCount: <derived null count schema>,
 ///    minValues: <derived min/max schema>,
 ///    maxValues: <derived min/max schema>,
+///    tightBounds: boolean,
 /// }
 /// ```
 pub(crate) fn stats_schema(
@@ -270,6 +271,13 @@ pub(crate) fn stats_schema(
             fields.push(StructField::nullable("minValues", min_max_schema.clone()));
             fields.push(StructField::nullable("maxValues", min_max_schema));
         }
+    }
+
+    // Match the kernel's expected stats schema, so a stored `stats_parsed` covers every leaf a
+    // kernel scan asks for and can be reused instead of re-parsing the JSON stats. With reuse
+    // off, keep the original schema.
+    if crate::kernel::snapshot::stats_reuse_enabled() {
+        fields.push(StructField::nullable("tightBounds", DataType::BOOLEAN));
     }
 
     StructType::try_new(fields).expect("Failed to construct StructType for stats_schema")
@@ -580,6 +588,15 @@ mod tests {
     use delta_kernel::schema::{ArrayType, DataType};
     use pretty_assertions::assert_eq;
 
+    /// The expected stats schema fields plus `tightBounds`, which [`stats_schema`] adds only with
+    /// stored stats reuse on (`DELTA_KERNEL_REUSE_CACHED_STATS`, read once per process).
+    fn with_tight_bounds(mut fields: Vec<StructField>) -> Vec<StructField> {
+        if crate::kernel::snapshot::stats_reuse_enabled() {
+            fields.push(StructField::nullable("tightBounds", DataType::BOOLEAN));
+        }
+        fields
+    }
+
     #[test]
     fn test_evaluate_arrow() {
         let handler = ArrowEvaluationHandler;
@@ -626,12 +643,12 @@ mod tests {
             StructType::try_new([StructField::nullable("id", DataType::LONG)]).unwrap();
 
         let stats_schema = stats_schema(&file_schema, &properties);
-        let expected = StructType::try_new([
+        let expected = StructType::try_new(with_tight_bounds(vec![
             StructField::nullable("numRecords", DataType::LONG),
             StructField::nullable("nullCount", file_schema.clone()),
             StructField::nullable("minValues", file_schema.clone()),
             StructField::nullable("maxValues", file_schema),
-        ])
+        ]))
         .unwrap();
 
         assert_eq!(&expected, &stats_schema);
@@ -690,12 +707,12 @@ mod tests {
         ])
         .unwrap();
 
-        let expected = StructType::try_new([
+        let expected = StructType::try_new(with_tight_bounds(vec![
             StructField::nullable("numRecords", DataType::LONG),
             StructField::nullable("nullCount", expected_null),
             StructField::nullable("minValues", expected_fields.clone()),
             StructField::nullable("maxValues", expected_fields.clone()),
-        ])
+        ]))
         .unwrap();
 
         assert_eq!(&expected, &stats_schema);
@@ -734,12 +751,12 @@ mod tests {
             .unwrap()
             .into_owned();
 
-        let expected = StructType::try_new([
+        let expected = StructType::try_new(with_tight_bounds(vec![
             StructField::nullable("numRecords", DataType::LONG),
             StructField::nullable("nullCount", null_count),
             StructField::nullable("minValues", expected_fields.clone()),
             StructField::nullable("maxValues", expected_fields.clone()),
-        ])
+        ]))
         .unwrap();
 
         assert_eq!(&expected, &stats_schema);
@@ -953,12 +970,12 @@ mod tests {
             .unwrap()
             .into_owned();
 
-        let expected = StructType::try_new([
+        let expected = StructType::try_new(with_tight_bounds(vec![
             StructField::nullable("numRecords", DataType::LONG),
             StructField::nullable("nullCount", null_count),
             StructField::nullable("minValues", expected_fields.clone()),
             StructField::nullable("maxValues", expected_fields.clone()),
-        ])
+        ]))
         .unwrap();
 
         assert_eq!(&expected, &stats_schema);
@@ -1002,12 +1019,12 @@ mod tests {
         ])
         .unwrap();
 
-        let expected = StructType::try_new([
+        let expected = StructType::try_new(with_tight_bounds(vec![
             StructField::nullable("numRecords", DataType::LONG),
             StructField::nullable("nullCount", expected_null_count),
             StructField::nullable("minValues", expected_min_max.clone()),
             StructField::nullable("maxValues", expected_min_max),
-        ])
+        ]))
         .unwrap();
 
         assert_eq!(&expected, &stats_schema);
@@ -1064,12 +1081,12 @@ mod tests {
         ])
         .unwrap();
 
-        let expected = StructType::try_new([
+        let expected = StructType::try_new(with_tight_bounds(vec![
             StructField::nullable("numRecords", DataType::LONG),
             StructField::nullable("nullCount", expected_null_count),
             StructField::nullable("minValues", expected_min_max.clone()),
             StructField::nullable("maxValues", expected_min_max),
-        ])
+        ]))
         .unwrap();
 
         assert_eq!(&expected, &stats_schema);
@@ -1100,11 +1117,11 @@ mod tests {
 
         // Expected minValues/maxValues schema: empty since no fields are eligible
         // Since there are no eligible fields, minValues and maxValues should not be present
-        let expected = StructType::try_new([
+        let expected = StructType::try_new(with_tight_bounds(vec![
             StructField::nullable("numRecords", DataType::LONG),
             StructField::nullable("nullCount", expected_null_count),
             // No minValues or maxValues fields since no primitive fields are eligible
-        ])
+        ]))
         .unwrap();
 
         assert_eq!(&expected, &stats_schema);
@@ -1140,12 +1157,12 @@ mod tests {
         let min_max_without_payload =
             StructType::try_new([StructField::nullable("id", DataType::LONG)]).unwrap();
 
-        let expected = StructType::try_new([
+        let expected = StructType::try_new(with_tight_bounds(vec![
             StructField::nullable("numRecords", DataType::LONG),
             StructField::nullable("nullCount", null_count),
             StructField::nullable("minValues", min_max_without_payload.clone()),
             StructField::nullable("maxValues", min_max_without_payload),
-        ])
+        ]))
         .unwrap();
 
         assert_eq!(&expected, &stats_schema(&file_schema, &properties));

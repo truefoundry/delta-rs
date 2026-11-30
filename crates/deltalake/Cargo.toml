@@ -43,6 +43,7 @@ ctor = "0.10"
 azure = ["deltalake-azure"]
 default = ["rustls"]
 datafusion = ["deltalake-core/datafusion"]
+parquet_encryption = ["deltalake-core/parquet_encryption"]
 datafusion-ext = ["datafusion"]
 gcs = ["deltalake-gcp"]
 glue = ["deltalake-catalog-glue"]

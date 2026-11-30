@@ -18,9 +18,17 @@ impl ReaderProperties {
         &self,
         session: &dyn datafusion::catalog::Session,
     ) -> datafusion::config::TableParquetOptions {
-        datafusion::config::TableParquetOptions {
+        let mut options = datafusion::config::TableParquetOptions {
             global: session.config().options().execution.parquet.clone(),
             ..Default::default()
+        };
+        // The query server registers this factory. DataFusion's Delta scan does not
+        // read a session-level factory id on its own.
+        if let Ok(factory_id) = std::env::var("TFY_PARQUET_CRYPTO_FACTORY_ID") {
+            if !factory_id.is_empty() {
+                options.crypto.factory_id = Some(factory_id);
+            }
         }
+        options
     }
 }

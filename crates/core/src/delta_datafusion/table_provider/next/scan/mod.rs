@@ -985,6 +985,7 @@ async fn get_read_plan(
         }
         // TableParquetOptions.crypto.factory_id is not read by ParquetSource.
         // The factory has to be attached here or column metadata is parsed as plaintext.
+        #[cfg(feature = "parquet_encryption")]
         if let Some(factory_id) = pq_options.crypto.factory_id.clone() {
             let factory = state
                 .runtime_env()

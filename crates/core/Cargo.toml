@@ -44,7 +44,7 @@ object_store = { workspace = true }
 roaring = "0.11.4"
 
 # datafusion
-datafusion = { workspace = true, optional = true, features = ["parquet_encryption"] }
+datafusion = { workspace = true, optional = true }
 datafusion-datasource = { workspace = true, optional = true }
 datafusion-physical-expr-adapter = { workspace = true, optional = true }
 datafusion-proto = { workspace = true, optional = true }
@@ -126,7 +126,7 @@ datafusion = [
     "datafusion-proto",
 ]
 datafusion-ext = ["datafusion"]
-parquet_encryption = ["datafusion"]
+parquet_encryption = ["datafusion", "datafusion/parquet_encryption"]
 json = ["parquet/json"]
 python = ["arrow/pyarrow"]
 native-tls = ["delta_kernel_default_engine/native-tls"]

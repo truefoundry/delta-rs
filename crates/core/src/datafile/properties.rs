@@ -22,8 +22,9 @@ impl ReaderProperties {
             global: session.config().options().execution.parquet.clone(),
             ..Default::default()
         };
-        // The query server registers this factory. DataFusion's Delta scan does not
-        // read a session-level factory id on its own.
+        // The consumer registers this factory in its RuntimeEnv. DataFusion's Delta
+        // scan does not read a session-level factory id on its own.
+        #[cfg(feature = "parquet_encryption")]
         if let Ok(factory_id) = std::env::var("TFY_PARQUET_CRYPTO_FACTORY_ID") {
             if !factory_id.is_empty() {
                 options.crypto.factory_id = Some(factory_id);

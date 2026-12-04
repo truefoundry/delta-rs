@@ -5,6 +5,11 @@
 //! scans, so read/parquet-IO config (future: per-file decryption) lives in one
 //! place. Read-side counterpart to `WriterProperties`.
 
+/// Identifier of the parquet encryption factory registered by the query server
+/// (`column_encryption::FACTORY_ID` in deltafusion-query-server).
+#[cfg(feature = "parquet_encryption")]
+const PARQUET_ENCRYPTION_FACTORY_ID: &str = "tfy-column-dek";
+
 /// Engine-agnostic parquet read configuration for a Delta scan.
 // Future fields (e.g. per-file decryption) attach here.
 #[derive(Clone, Debug, Default)]
@@ -22,13 +27,11 @@ impl ReaderProperties {
             global: session.config().options().execution.parquet.clone(),
             ..Default::default()
         };
-        // The consumer registers this factory in its RuntimeEnv. DataFusion's Delta
-        // scan does not read a session-level factory id on its own.
+        // The query server registers this factory in its RuntimeEnv. DataFusion's
+        // Delta scan does not read a session-level factory id on its own.
         #[cfg(feature = "parquet_encryption")]
-        if let Ok(factory_id) = std::env::var("TFY_PARQUET_CRYPTO_FACTORY_ID") {
-            if !factory_id.is_empty() {
-                options.crypto.factory_id = Some(factory_id);
-            }
+        {
+            options.crypto.factory_id = Some(PARQUET_ENCRYPTION_FACTORY_ID.to_string());
         }
         options
     }

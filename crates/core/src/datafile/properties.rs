@@ -10,6 +10,15 @@
 #[cfg(feature = "parquet_encryption")]
 const PARQUET_ENCRYPTION_FACTORY_ID: &str = "tfy-column-dek";
 
+/// Whether the query server's column-decryption toggle is on.
+///
+/// Mirrors `TRACE_ENCRYPTION_ENABLED` in deltafusion-query-server, whose clap
+/// bool parser accepts only the exact values `true` and `false`.
+#[cfg(feature = "parquet_encryption")]
+fn column_decryption_enabled() -> bool {
+    std::env::var("TRACE_ENCRYPTION_ENABLED").as_deref() == Ok("true")
+}
+
 /// Engine-agnostic parquet read configuration for a Delta scan.
 // Future fields (e.g. per-file decryption) attach here.
 #[derive(Clone, Debug, Default)]
@@ -27,10 +36,12 @@ impl ReaderProperties {
             global: session.config().options().execution.parquet.clone(),
             ..Default::default()
         };
-        // The query server registers this factory in its RuntimeEnv. DataFusion's
-        // Delta scan does not read a session-level factory id on its own.
+        // The query server registers this factory in its RuntimeEnv only when
+        // `TRACE_ENCRYPTION_ENABLED=true`. DataFusion's Delta scan does not read
+        // a session-level factory id on its own, so attach it here only when the
+        // toggle is on; otherwise every plaintext scan would require a factory.
         #[cfg(feature = "parquet_encryption")]
-        {
+        if column_decryption_enabled() {
             options.crypto.factory_id = Some(PARQUET_ENCRYPTION_FACTORY_ID.to_string());
         }
         options

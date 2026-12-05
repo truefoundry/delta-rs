@@ -126,6 +126,7 @@ datafusion = [
     "datafusion-proto",
 ]
 datafusion-ext = ["datafusion"]
+parquet_encryption = ["datafusion", "datafusion/parquet_encryption"]
 json = ["parquet/json"]
 python = ["arrow/pyarrow"]
 native-tls = ["delta_kernel_default_engine/native-tls"]

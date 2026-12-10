@@ -1529,7 +1529,7 @@ pub(super) mod util {
 }
 
 /// Z-order utilities
-pub(super) mod zorder {
+pub mod zorder {
     use super::*;
 
     use arrow::buffer::{Buffer, OffsetBuffer, ScalarBuffer};
@@ -1541,7 +1541,7 @@ pub(super) mod zorder {
 
     pub use self::datafusion::ZOrderExecContext;
 
-    pub(super) mod datafusion {
+    pub mod datafusion {
         use super::*;
         use url::Url;
 

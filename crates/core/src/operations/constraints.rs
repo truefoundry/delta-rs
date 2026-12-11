@@ -269,14 +269,15 @@ impl std::future::IntoFuture for ConstraintBuilder {
 mod tests {
     use std::sync::Arc;
 
-    use arrow_array::{Array, Int32Array, RecordBatch, StringArray};
+    use arrow_array::{Array, Decimal128Array, Int32Array, RecordBatch, StringArray};
     use arrow_schema::{DataType as ArrowDataType, Field, Schema as ArrowSchema};
     use datafusion::logical_expr::{col, lit};
     use std::collections::HashMap;
 
+    use crate::kernel::transaction::{CommitConflictError, TransactionError};
     use crate::table::config::TablePropertiesExt as _;
     use crate::writer::test_utils::{create_bare_table, get_arrow_schema, get_record_batch};
-    use crate::{DeltaResult, DeltaTable};
+    use crate::{DeltaResult, DeltaTable, DeltaTableError};
 
     fn get_constraint(table: &DeltaTable, name: &str) -> String {
         table
@@ -556,6 +557,84 @@ mod tests {
         let err = table.write(vec![batch]).await;
 
         assert!(err.is_ok());
+        Ok(())
+    }
+
+    fn decimal_batch(ids: Vec<i32>, prices_cents: Vec<i128>) -> DeltaResult<RecordBatch> {
+        let schema = Arc::new(ArrowSchema::new(vec![
+            Field::new("id", ArrowDataType::Int32, false),
+            Field::new("price", ArrowDataType::Decimal128(10, 2), true),
+        ]));
+        let prices = Decimal128Array::from(prices_cents).with_precision_and_scale(10, 2)?;
+        Ok(RecordBatch::try_new(
+            schema,
+            vec![Arc::new(Int32Array::from(ids)), Arc::new(prices)],
+        )?)
+    }
+
+    #[tokio::test]
+    async fn test_add_constraint_on_decimal_column_keeps_literal_scale() -> DeltaResult<()> {
+        // 19.99 and 45.00 both satisfy `price > 10.5`
+        let table = DeltaTable::new_in_memory()
+            .write(vec![decimal_batch(vec![1, 2], vec![1999, 4500])?])
+            .await?;
+
+        let table = table
+            .add_constraint()
+            .with_constraint("price_floor", "price > 10.5")
+            .await?;
+
+        // The literal is coerced to decimal(10, 2); the stored SQL must keep its scale.
+        assert_eq!(
+            get_constraint(&table, "delta.constraints.price_floor"),
+            "price > '10.50'::decimal(10, 2)"
+        );
+
+        // 20.00 passes the constraint, 5.00 does not.
+        let table = table
+            .write(vec![decimal_batch(vec![3], vec![2000])?])
+            .await?;
+        let err = table.write(vec![decimal_batch(vec![4], vec![500])?]).await;
+        assert!(err.is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_add_constraint_conflicts_with_concurrent_violating_append() -> DeltaResult<()> {
+        let table = create_bare_table()
+            .write(vec![get_record_batch(None, false)])
+            .await?;
+        let stale = table.clone();
+        let invalid_values: Vec<Arc<dyn Array>> = vec![
+            Arc::new(StringArray::from(vec!["A"])),
+            Arc::new(Int32Array::from(vec![-10])),
+            Arc::new(StringArray::from(vec!["2021-02-02"])),
+        ];
+        let batch = RecordBatch::try_new(get_arrow_schema(&None), invalid_values)?;
+        let mut appended = table.write(vec![batch]).await?;
+
+        let result = stale
+            .add_constraint()
+            .with_constraint("id", "value > 0")
+            .await;
+
+        assert!(
+            matches!(
+                result,
+                Err(DeltaTableError::Transaction {
+                    source: TransactionError::CommitConflict(CommitConflictError::ConcurrentAppend)
+                })
+            ),
+            "{result:?}"
+        );
+        appended.update_state().await?;
+        assert!(
+            appended
+                .snapshot()?
+                .table_config()
+                .get_constraints()
+                .is_empty()
+        );
         Ok(())
     }
 }

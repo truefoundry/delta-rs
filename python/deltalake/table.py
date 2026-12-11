@@ -62,13 +62,19 @@ SUPPORTED_WRITER_FEATURES = {
     "appendOnly",
     "invariants",
     "timestampNtz",
+    "v2Checkpoint",
     "variantType",
     "variantType-preview",
 }
 
 MAX_SUPPORTED_READER_VERSION = 3
 NOT_SUPPORTED_READER_VERSION = -1
-SUPPORTED_READER_FEATURES = {"timestampNtz", "variantType", "variantType-preview"}
+SUPPORTED_READER_FEATURES = {
+    "timestampNtz",
+    "v2Checkpoint",
+    "variantType",
+    "variantType-preview",
+}
 
 FSCK_METRICS_FILES_REMOVED_LABEL = "files_removed"
 
@@ -778,21 +784,27 @@ class DeltaTable:
         This requires that add actions have been added to the Delta table with
         per-file statistics enabled. Because this is an optional field this
         "count" will be less than or equal to the true row count of the table.
+        Rows marked as deleted by deletion vectors are not counted.
         In order to get an exact number of rows a full table scan must happen
 
         Returns:
             The approximate number of rows for this specific table
         """
-        total_rows = 0
+        actions = self.get_add_actions(flatten=True)
+        num_records: list[int | None] = actions.column("num_records").to_pylist()
+        deleted_rows: list[int | None]
+        if "deletion_vector.cardinality" in actions.column_names:
+            deleted_rows = actions.column("deletion_vector.cardinality").to_pylist()
+        else:
+            deleted_rows = [None] * len(num_records)
 
-        for value in self.get_add_actions().column("num_records").to_pylist():
-            # Add action file statistics are optional and so while most modern
-            # tables are _likely_ to have this information it is not
-            # guaranteed.
-            if value is not None:
-                total_rows += value
-
-        return total_rows
+        # Add action file statistics are optional and so while most modern
+        # tables are _likely_ to have this information it is not guaranteed.
+        return sum(
+            records - (deleted or 0)
+            for records, deleted in zip(num_records, deleted_rows)
+            if records is not None
+        )
 
     def vacuum(
         self,
@@ -811,7 +823,11 @@ class DeltaTable:
         plus any files not mentioned in the logs (unless they start with underscore).
 
         Args:
-            retention_hours: the retention threshold in hours, if none then the value from `delta.deletedFileRetentionDuration` is used or default of 1 week otherwise.
+            retention_hours: the retention threshold in hours. If None, the value of the
+                `delta.deletedFileRetentionDuration` table property is used (default: 1 week).
+                Set the property when creating the table via the `configuration` argument of
+                `write_deltalake`, or on an existing table with
+                `dt.alter.set_table_properties({TableProperty.DELETED_FILE_RETENTION_DURATION: "interval 30 days"})`.
             dry_run: when activated, list only the files, delete otherwise
             enforce_retention_duration: when disabled, accepts retention hours smaller than the value from `delta.deletedFileRetentionDuration`.
             commit_properties: properties of the transaction commit. If None, default values are used.
@@ -887,6 +903,7 @@ class DeltaTable:
     ) -> dict[str, Any]:
         """`UPDATE` records in the Delta Table that matches an optional predicate. Either updates or new_values needs
         to be passed for it to execute.
+        If a datetime object without a timezone is passed in `new_values`, the UTC timezone will be assumed.
 
         Args:
             updates: a mapping of column name to update SQL expression.
@@ -954,6 +971,8 @@ class DeltaTable:
                 elif isinstance(value, str):
                     value = "'" + value.replace("'", "''") + "'"
                 elif isinstance(value, datetime):
+                    if value.tzinfo is None:
+                        value = value.replace(tzinfo=timezone.utc)
                     value = str(
                         int(value.timestamp() * 1000 * 1000)
                     )  # convert to microseconds
@@ -1214,7 +1233,14 @@ class DeltaTable:
                     "but these are not yet supported by the deltalake reader."
                 )
 
-        if (
+        # minReaderVersion 2 tables carry column mapping without a
+        # reader_features list, so the feature check alone misses them and the
+        # scanner reads logical column names against physical parquet columns,
+        # returning all nulls. Check the table configuration directly.
+        column_mapping_mode = self.metadata().configuration.get(
+            "delta.columnMapping.mode", "none"
+        )
+        if column_mapping_mode not in ("none",) or (
             table_protocol.reader_features
             and "columnMapping" in table_protocol.reader_features
         ):
@@ -1451,6 +1477,10 @@ class DeltaTable:
         When ``flatten=False`` (default), partition values and column
         statistics are returned as nested struct columns (``partition``,
         ``null_count``, ``min``, ``max``).
+
+        If the table supports deletion vectors, a nested ``deletion_vector``
+        column holds each file's deletion vector descriptor (null when the
+        file has none). Its ``cardinality`` field is the number of deleted rows.
 
         When ``flatten=True``, those structs are flattened into
         top-level columns with dot-separated prefixes, e.g.

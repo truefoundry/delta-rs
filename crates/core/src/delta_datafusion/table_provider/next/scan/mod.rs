@@ -581,7 +581,19 @@ async fn get_data_scan_plan(
         // NOTE: `PartitionedFile::with_statistics` appends exact stats for partition columns based
         // on `partition_values`, so partition values must be set first.
         partitioned_file.partition_values = vec![file_value.clone()];
-        partitioned_file = partitioned_file.with_statistics(Arc::new(f.stats));
+        if f.stats.column_statistics.is_empty() {
+            // No predicate to prune on (#4522): keep only num_rows/total_byte_size, no
+            // per-file column vector. Assign directly so `with_statistics` doesn't add a
+            // partition-column entry; table-level column stats are rebuilt below.
+            partitioned_file.statistics = Some(Arc::new(f.stats));
+        } else {
+            // Avoid doubling the stats Vec when `with_statistics` appends partition entries.
+            let mut stats = f.stats;
+            stats
+                .column_statistics
+                .reserve_exact(partitioned_file.partition_values.len());
+            partitioned_file = partitioned_file.with_statistics(Arc::new(stats));
+        }
         Ok::<_, DataFusionError>((f.file_url.as_object_store_url(), partitioned_file))
     };
 
@@ -867,31 +879,62 @@ const MAX_PARTITION_DICT_CARDINALITY: usize = (u16::MAX as usize) + 1;
 
 fn partitioned_files_to_file_groups(
     files: impl IntoIterator<Item = PartitionedFile>,
+    target_partitions: usize,
 ) -> Vec<FileGroup> {
-    let max_files_in_file_group: usize = std::env::var("MAX_FILES_IN_FILE_GROUP")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(MAX_PARTITION_DICT_CARDINALITY);
+    partitioned_files_to_file_groups_with_limit(
+        files,
+        target_partitions,
+        max_files_per_group_override(std::env::var(MAX_FILES_IN_FILE_GROUP_ENV).ok().as_deref())
+            .unwrap_or(MAX_PARTITION_DICT_CARDINALITY),
+    )
+}
 
-    partitioned_files_to_file_groups_with_limit(files, max_files_in_file_group)
+/// Name of the environment variable that overrides the maximum number of files in one file group.
+const MAX_FILES_IN_FILE_GROUP_ENV: &str = "MAX_FILES_IN_FILE_GROUP";
+
+/// Parses the `MAX_FILES_IN_FILE_GROUP` override.
+///
+/// Returns `None` when the variable is unset, empty, not a positive integer, so the caller falls
+/// back to the default limit. Values above [`MAX_PARTITION_DICT_CARDINALITY`] are capped because
+/// larger groups would overflow the file-id partition dictionary.
+fn max_files_per_group_override(value: Option<&str>) -> Option<usize> {
+    value
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|v| *v > 0)
+        .map(|v| v.min(MAX_PARTITION_DICT_CARDINALITY))
 }
 
 fn partitioned_files_to_file_groups_with_limit(
     files: impl IntoIterator<Item = PartitionedFile>,
+    target_partitions: usize,
     max_files_per_group: usize,
 ) -> Vec<FileGroup> {
-    let file_groups = files
-        .into_iter()
-        // Each `PartitionedFile` is assigned to exactly one file group. DeltaScanStream stores
-        // row ordinal counters per execution partition. Whole file ownership is required for
-        // scan row ordinals.
-        // Partition values are dictionary encoded using a UInt16 key (DataFusion's default
-        // `wrap_partition_type_in_dict`). Keep file groups small enough that the file-id partition
-        // dictionary doesn't exceed the key space (one distinct value per file).
-        .chunks(max_files_per_group)
-        .into_iter()
-        .map(|chunk| chunk.collect::<FileGroup>())
-        .collect_vec();
+    // Each `PartitionedFile` is assigned to exactly one file group. DeltaScanStream stores
+    // row ordinal counters per execution partition. Whole file ownership is required for
+    // scan row ordinals, so files are distributed round robin rather than range split.
+    //
+    // The group count drives scan parallelism: one group is one execution partition, and
+    // files within a group are read sequentially. A single group serializes every file
+    // fetch, which is ruinous on remote stores with many small files. DataFusion's own
+    // repartitioning does not help here: it declines below repartition_file_min_size and
+    // would split files across streams, which row ordinals forbid.
+    //
+    // Partition values are dictionary encoded using a UInt16 key (DataFusion's default
+    // `wrap_partition_type_in_dict`). Keep file groups small enough that the file-id partition
+    // dictionary doesn't exceed the key space (one distinct value per file).
+    let files = files.into_iter().collect_vec();
+    if files.is_empty() {
+        return Vec::new();
+    }
+    let group_count = target_partitions
+        .max(1)
+        .max(files.len().div_ceil(max_files_per_group))
+        .min(files.len());
+    let mut file_groups = vec![Vec::new(); group_count];
+    for (index, file) in files.into_iter().enumerate() {
+        file_groups[index % group_count].push(file);
+    }
+    let file_groups = file_groups.into_iter().map(FileGroup::new).collect_vec();
 
     #[cfg(debug_assertions)]
     {
@@ -943,10 +986,7 @@ async fn get_read_plan(
     let parquet_read_schema = &parquet_read_schema;
 
     let pq_options = crate::datafile::ReaderProperties::default().to_table_parquet_options(state);
-    debug!(
-        metadata_size_hint = ?pq_options.global.metadata_size_hint,
-        "Delta scan parquet metadata size hint"
-    );
+    let metadata_size_hint = pq_options.global.metadata_size_hint;
 
     let mut full_read_schema = SchemaBuilder::from(parquet_read_schema.as_ref().clone());
     full_read_schema.push(file_id_field.as_ref().clone().with_nullable(true));
@@ -979,9 +1019,8 @@ async fn get_read_plan(
         let mut file_source = ParquetSource::new(table_schema)
             .with_table_parquet_options(pq_options.clone())
             .with_parquet_file_reader_factory(reader_factory);
-        // ParquetSource ignores `metadata_size_hint` in its table options.
-        if let Some(metadata_size_hint) = pq_options.global.metadata_size_hint {
-            file_source = file_source.with_metadata_size_hint(metadata_size_hint);
+        if let Some(hint) = metadata_size_hint {
+            file_source = file_source.with_metadata_size_hint(hint);
         }
         // TableParquetOptions.crypto.factory_id is not read by ParquetSource.
         // The factory has to be attached here or column metadata is parsed as plaintext.
@@ -1044,9 +1083,18 @@ async fn get_read_plan(
             file_source = file_source.with_predicate(predicate);
         }
 
-        let file_groups = partitioned_files_to_file_groups(files);
-        let (file_groups, statistics) =
+        let file_groups =
+            partitioned_files_to_file_groups(files, state.config().target_partitions());
+        let full_table_width = full_table_schema.fields().len();
+        let (file_groups, mut statistics) =
             compute_all_files_statistics(file_groups, full_table_schema, true, false)?;
+
+        // Per-file column stats are omitted when there's no predicate (#4522); the merged
+        // stat then has an empty column vector. Rebuild it as all-unknown full width so the
+        // file source and `map_statistics` see the expected column count.
+        if statistics.column_statistics.is_empty() && full_table_width > 0 {
+            statistics.column_statistics = vec![ColumnStatistics::new_unknown(); full_table_width];
+        }
 
         let file_group_count = file_groups.len();
         let builder = FileScanConfigBuilder::new(store_url, Arc::new(file_source))
@@ -1210,10 +1258,71 @@ mod tests {
             .map(|i| PartitionedFile::new(format!("memory:///f{i}.parquet"), 0))
             .collect_vec();
 
-        let groups = partitioned_files_to_file_groups(files);
+        let groups = partitioned_files_to_file_groups(files, 1);
         assert_eq!(groups.len(), 2);
-        assert_eq!(groups[0].len(), MAX_PARTITION_DICT_CARDINALITY);
-        assert_eq!(groups[1].len(), 1);
+        assert!(
+            groups
+                .iter()
+                .all(|g| g.len() <= MAX_PARTITION_DICT_CARDINALITY)
+        );
+        let total: usize = groups.iter().map(|g| g.len()).sum();
+        assert_eq!(total, MAX_PARTITION_DICT_CARDINALITY + 1);
+    }
+
+    #[test]
+    fn test_partitioned_files_to_file_groups_spreads_across_target_partitions() {
+        let files = (0..10)
+            .map(|i| PartitionedFile::new(format!("memory:///f{i}.parquet"), 0))
+            .collect_vec();
+
+        let groups = partitioned_files_to_file_groups(files, 4);
+        assert_eq!(groups.len(), 4);
+        let sizes = groups.iter().map(|g| g.len()).collect_vec();
+        assert_eq!(sizes, vec![3, 3, 2, 2]);
+
+        // never more groups than files
+        let groups = partitioned_files_to_file_groups(
+            (0..2)
+                .map(|i| PartitionedFile::new(format!("memory:///g{i}.parquet"), 0))
+                .collect_vec(),
+            8,
+        );
+        assert_eq!(groups.len(), 2);
+
+        assert!(partitioned_files_to_file_groups(Vec::new(), 4).is_empty());
+    }
+
+    #[test]
+    fn test_max_files_per_group_override_ignores_unset_or_invalid_values() {
+        // Unset, empty and invalid values fall back to the upstream behaviour.
+        for value in [None, Some(""), Some("   "), Some("abc"), Some("0"), Some("-5"), Some("1.5")]
+        {
+            assert_eq!(max_files_per_group_override(value), None, "value: {value:?}");
+        }
+    }
+
+    #[test]
+    fn test_max_files_per_group_override_parses_and_caps_values() {
+        assert_eq!(max_files_per_group_override(Some("100")), Some(100));
+        assert_eq!(max_files_per_group_override(Some(" 100 ")), Some(100));
+        // Larger groups would overflow the file-id partition dictionary.
+        assert_eq!(
+            max_files_per_group_override(Some("1000000")),
+            Some(MAX_PARTITION_DICT_CARDINALITY)
+        );
+    }
+
+    #[test]
+    fn test_max_files_per_group_override_creates_more_groups_than_target_partitions() {
+        let files = (0..10)
+            .map(|i| PartitionedFile::new(format!("memory:///f{i}.parquet"), 0))
+            .collect_vec();
+
+        // With a cap of 3 files per group, 10 files need 4 groups even though only 2 are targeted.
+        let groups = partitioned_files_to_file_groups_with_limit(files, 2, 3);
+        assert_eq!(groups.len(), 4);
+        assert!(groups.iter().all(|g| g.len() <= 3));
+        assert_eq!(groups.iter().map(|g| g.len()).sum::<usize>(), 10);
     }
 
     #[test]
@@ -1443,7 +1552,7 @@ mod tests {
             PartitionedFile::new("memory:///same.parquet", 0),
         ];
 
-        let _ = partitioned_files_to_file_groups_with_limit(files, 1);
+        let _ = partitioned_files_to_file_groups_with_limit(files, 1, 1);
     }
 
     #[test]

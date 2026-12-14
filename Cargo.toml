@@ -19,8 +19,7 @@ repository = "https://github.com/delta-io/delta.rs"
 #delta_kernel = { package = "buoyant_kernel", path = "../delta-kernel-rs/kernel", features = [
 #delta_kernel = { package = "buoyant_kernel", git = "https://github.com/buoyant-data/delta-kernel-rs", rev = "ab66589067127b81c87690370e9b2c6e5129bcdf", features = [
 #delta_kernel = { package = "buoyant_kernel", git = "https://github.com/truefoundry/delta-kernel-rs-v2", branch = "tf-0.28.0", version = "0.28.0", features = [
-# stats_reuse: the kernel branch under review. Switch back to tf-0.28.0 once it merges.
-delta_kernel = { package = "buoyant_kernel", git = "https://github.com/truefoundry/delta-kernel-rs-v2", branch = "stats_reuse", version = "0.28.0", features = [
+delta_kernel = { package = "buoyant_kernel", git = "https://github.com/truefoundry/delta-kernel-rs-v2", branch = "tf-0.28.1", version = "0.28.1", features = [
     "arrow-59",
     "internal-api",
 ] }
